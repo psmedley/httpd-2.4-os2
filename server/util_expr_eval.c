@@ -198,9 +198,13 @@ static const char *ap_expr_eval_re_backref(ap_expr_eval_ctx_t *ctx, unsigned int
         || **ctx->re_source == '\0' || ctx->re_nmatch < n + 1)
         return "";
 
-    len = ctx->re_pmatch[n].rm_eo - ctx->re_pmatch[n].rm_so;
-    if (len == 0)
+    /* A group which did not participate in the match has rm_so == rm_eo
+     * == -1; expand only a group with a non-empty span in the source.
+     */
+    if (ctx->re_pmatch[n].rm_so < 0
+        || ctx->re_pmatch[n].rm_eo <= ctx->re_pmatch[n].rm_so)
         return "";
+    len = ctx->re_pmatch[n].rm_eo - ctx->re_pmatch[n].rm_so;
 
     return apr_pstrndup(ctx->p, *ctx->re_source + ctx->re_pmatch[n].rm_so, len);
 }
@@ -303,6 +307,15 @@ static int ap_expr_eval_comp(ap_expr_eval_ctx_t *ctx, const ap_expr_t *node)
                 result = (0 == ap_regexec(regex, word, ctx->re_nmatch,
                                           ctx->re_pmatch, 0));
                 *ctx->re_source = result ? word : NULL;
+                if (!result) {
+                    /* ap_regexec() leaves the vector untouched on no
+                     * match, don't let stale offsets linger
+                     */
+                    apr_size_t i;
+                    for (i = 0; i < ctx->re_nmatch; ++i) {
+                        ctx->re_pmatch[i].rm_so = ctx->re_pmatch[i].rm_eo = -1;
+                    }
+                }
             }
             else {
                 result = (0 == ap_regexec(regex, word, 0, NULL, 0));
@@ -1380,7 +1393,10 @@ static const char *const request_var_names[] = {
     "CONTEXT_DOCUMENT_ROOT",    /* 26 */
     "REQUEST_STATUS",           /* 27 */
     "REMOTE_ADDR",              /* 28 */
-    "REMOTE_PORT",              /* 29 */
+    "SERVER_PROTOCOL_VERSION",  /* 29 */
+    "SERVER_PROTOCOL_VERSION_MAJOR",  /* 30 */
+    "SERVER_PROTOCOL_VERSION_MINOR",  /* 31 */
+    "REMOTE_PORT",              /* 32 */
     NULL
 };
 
@@ -1471,7 +1487,27 @@ static const char *request_var_fn(ap_expr_eval_ctx_t *ctx, const void *data)
     case 28:
         return r->useragent_ip;
     case 29:
-        return apr_psprintf(ctx->p, "%u", ctx->c->client_addr->port);
+        switch (r->proto_num) {
+        case 1001:  return "1001";   /* 1.1 */
+        case 1000:  return "1000";   /* 1.0 */
+        case 9:     return "9";      /* 0.9 */
+        }
+        return apr_psprintf(ctx->p, "%d", r->proto_num);
+    case 30:
+        switch (HTTP_VERSION_MAJOR(r->proto_num)) {
+        case 0:     return "0";
+        case 1:     return "1";
+        }
+        return apr_psprintf(ctx->p, "%d", HTTP_VERSION_MAJOR(r->proto_num));
+    case 31:
+        switch (HTTP_VERSION_MINOR(r->proto_num)) {
+        case 0:     return "0";
+        case 1:     return "1";
+        case 9:     return "9";
+        }
+        return apr_psprintf(ctx->p, "%d", HTTP_VERSION_MINOR(r->proto_num));
+    case 32:
+        return apr_psprintf(ctx->p, "%u", r->useragent_addr->port);
     default:
         ap_assert(0);
         return NULL;

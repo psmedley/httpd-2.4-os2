@@ -84,7 +84,7 @@
 #include "ap_expr.h"
 
 /* keep first for compat API */
-#ifndef OPENSSL_API_COMPAT
+#if !defined(OPENSSL_API_COMPAT) && !defined(AP_DEBUG)
 #define OPENSSL_API_COMPAT 0x10101000 /* for ENGINE_ API */
 #endif
 #include "mod_ssl_openssl.h"
@@ -149,6 +149,12 @@
 #define MODSSL_X509_EXT_CONST const
 #else
 #define MODSSL_X509_EXT_CONST
+#endif
+
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+#define MODSSL_X509_NAME_CONST const
+#else
+#define MODSSL_X509_NAME_CONST
 #endif
 
 #if defined(LIBRESSL_VERSION_NUMBER)
@@ -287,6 +293,10 @@ void free_bio_methods(void);
 #if OPENSSL_VERSION_NUMBER < 0x10002000L || \
 	(defined(LIBRESSL_VERSION_NUMBER) && LIBRESSL_VERSION_NUMBER < 0x2070000f)
 #define X509_STORE_CTX_get0_store(x) (x->ctx)
+#endif
+
+#if OPENSSL_VERSION_NUMBER < 0x40100000L
+#define ASN1_STRING_get_length(x)  ((size_t)ASN1_STRING_length(x))
 #endif
 
 #if OPENSSL_VERSION_NUMBER < 0x10000000L
@@ -623,7 +633,8 @@ typedef struct {
     ssl_shutdown_type_e shutdown_type;
     const char *verify_info;
     const char *verify_error;
-    int verify_depth;
+    int verified_depth;        /* depth of the client certificate chain as
+                                * last verified, UNSET if not known */
     int disabled;
     enum {
         NON_SSL_OK = 0,        /* is SSL request, or error handling completed */
@@ -646,6 +657,10 @@ typedef struct {
     const char *cipher_suite; /* cipher suite used in last reneg */
     int service_unavailable;  /* thouugh we negotiate SSL, no requests will be served */
     int vhost_found;          /* whether we found vhost from SNI already */
+    int client_cert_expected; /* set during the initial handshake and while a
+                               * request's access checks run: the only times
+                               * a client certificate is accepted */
+    int initial_handshake_done;
 } SSLConnRec;
 
 /* BIG FAT WARNING: SSLModConfigRec has unusual memory lifetime: it is
