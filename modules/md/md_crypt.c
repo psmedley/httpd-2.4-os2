@@ -73,6 +73,10 @@
 #define MD_OPENSSL_10x
 #endif
 
+#if OPENSSL_VERSION_NUMBER < 0x40100000L
+#define ASN1_STRING_get_length(x)  ((size_t)ASN1_STRING_length(x))
+#endif
+
 static int initialized;
 
 struct md_pkey_t {
@@ -205,9 +209,10 @@ static int pem_passwd(char *buf, int size, int rwflag, void *baton)
 /* date time things */
 
 /* Get the apr time (micro seconds, since 1970) from an ASN1 time, as stored in X509
- * certificates. OpenSSL now has a utility function, but other *SSL derivatives have
- * not caught up yet or chose to ignore. An alternative is implemented, we prefer
- * however the *SSL to maintain such things.
+ * certificates. Where available (OpenSSL >= 1.1.1), convert it directly via
+ * ASN1_TIME_to_tm() rather than as an offset from the current time, since the
+ * latter samples "now" twice and is racy by up to a second. Older OpenSSL/LibreSSL
+ * builds keep their existing conversions below.
  */
 static apr_time_t md_asn1_time_get(const ASN1_TIME* time)
 {
@@ -250,6 +255,33 @@ static apr_time_t md_asn1_time_get(const ASN1_TIME* time)
     t.tm_sec  = (str[i++] - '0') * 10;
     t.tm_sec += (str[i++] - '0');
     
+    if (APR_SUCCESS == apr_time_exp_gmt_get(&ts, &t)) {
+        return ts;
+    }
+    return 0;
+#elif OPENSSL_VERSION_NUMBER >= 0x10101000L && !defined(LIBRESSL_VERSION_NUMBER)
+    /* Convert the ASN1_TIME directly to an absolute calendar time. Do not
+     * reconstruct it as "now + diff-from-now": ASN1_TIME_diff() samples
+     * the current time itself, independently of the apr_time_now() call
+     * below, so if the wall clock ticks over a second between the two
+     * reads the result is off by one second. That race is real, not
+     * theoretical: it intermittently broke exact-timestamp comparisons
+     * in test/modules/md/test_920_status.py. */
+    struct tm exp_tm;
+    apr_time_exp_t t;
+    apr_time_t ts;
+
+    if (!ASN1_TIME_to_tm(time, &exp_tm)) {
+        return 0;
+    }
+    memset(&t, 0, sizeof(t));
+    t.tm_sec  = exp_tm.tm_sec;
+    t.tm_min  = exp_tm.tm_min;
+    t.tm_hour = exp_tm.tm_hour;
+    t.tm_mday = exp_tm.tm_mday;
+    t.tm_mon  = exp_tm.tm_mon;
+    t.tm_year = exp_tm.tm_year;
+
     if (APR_SUCCESS == apr_time_exp_gmt_get(&ts, &t)) {
         return ts;
     }
@@ -1335,7 +1367,7 @@ int md_cert_covers_md(md_cert_t *cert, const md_t *md)
 
 const char *md_cert_get_issuer_name(const md_cert_t *cert, apr_pool_t *p)
 {
-    X509_NAME *xname = X509_get_issuer_name(cert->x509);
+    const X509_NAME *xname = X509_get_issuer_name(cert->x509);
     if (xname) {
       char *name, *s = X509_NAME_oneline(xname, NULL, 0);
       name = apr_pstrdup(p, s);
@@ -1384,7 +1416,7 @@ apr_status_t md_cert_get_alt_names(apr_array_header_t **pnames, const md_cert_t 
     if (xalt_names) {
         GENERAL_NAME *cval;
         const unsigned char *ip;
-        int len;
+        apr_size_t len;
         
         names = apr_array_make(p, sk_GENERAL_NAME_num(xalt_names), sizeof(char *));
         for (i = 0; i < sk_GENERAL_NAME_num(xalt_names); ++i) {
@@ -1397,7 +1429,7 @@ apr_status_t md_cert_get_alt_names(apr_array_header_t **pnames, const md_cert_t 
                     OPENSSL_free(buf);
                     break;
                 case GEN_IPADD:
-                    len = ASN1_STRING_length(cval->d.iPAddress);
+                    len = ASN1_STRING_get_length(cval->d.iPAddress);
 #if OPENSSL_VERSION_NUMBER < 0x10100000L
                     ip = ASN1_STRING_data(cval->d.iPAddress);
 #else
@@ -2253,7 +2285,7 @@ apr_status_t md_cert_get_ari_cert_id(const char **pari_cert_id,
                       "cert has no authority key id in extension");
         return APR_ENOENT;
     }
-    akid_buf.len = (apr_size_t)ASN1_STRING_length(aki);
+    akid_buf.len = (apr_size_t)ASN1_STRING_get_length(aki);
     akid_buf.data = (const char *)ASN1_STRING_get0_data(aki);
     akid_buf.free_data = NULL;
 
