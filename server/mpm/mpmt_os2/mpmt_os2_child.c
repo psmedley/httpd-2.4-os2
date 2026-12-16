@@ -347,57 +347,83 @@ void ap_mpm_child_main(apr_pool_t *pconf)
     DosPostEventSem(shutdown_event);
     DosWaitThread(&server_maint_tid, DCWW_WAIT);
 
-    if (is_graceful) {
-        char someleft;
-        int retries = 0;
-
-        /* tell our worker threads to exit */
-        for (c=0; c<HARD_THREAD_LIMIT; c++) {
-            if (ap_scoreboard_image->servers[child_slot][c].status != SERVER_DEAD) {
-                /* Pass exit request to worker thread */
-                /* 2015-02-03 SHL handle queue full and other errors */
-                for (try = 0; try < 10; try++) {
-                    rc = DosWriteQueue(workq, WORKTYPE_EXIT, 0, NULL, 0);
-                    if (rc == NO_ERROR)
-                        break;          /* OK */
-                    if (rc != ERROR_QUE_NO_MEMORY)
-                        break;          /* Fatal */
-                    DosSleep(100);
-                }
-                if (rc != NO_ERROR) {
-                    ap_log_error(APLOG_MARK, APLOG_ERR, APR_FROM_OS_ERROR(rc),
-                                 ap_server_conf,
-                                 "DosWriteQueue failed writing exit request");
-                    clean_child_exit(APEXIT_CHILDFATAL);
-                    /* Does not return */
-                }
-            }
-        }
-
-        do {
-            someleft = 0;
-
-            for (c=0; c<HARD_THREAD_LIMIT; c++) {
-                if (ap_scoreboard_image->servers[child_slot][c].status != SERVER_DEAD) {
-                    someleft = 1;
-                    DosSleep(1000);
-                    break;
-                }
-            }
-            if (++retries >= 3) {
-              is_graceful = 0;          /* Time to force the issue */
-              break;
-            }
-        } while (someleft);
-    }
-
+    /* An immediate shutdown drops the connections still queued, so that the
+     * idle workers reach their exit request without serving them first.
+     */
     if (!is_graceful) {
         DosPurgeQueue(workq);
+    }
 
-        for (c=0; c<HARD_THREAD_LIMIT; c++) {
-            if (ap_scoreboard_image->servers[child_slot][c].status != SERVER_DEAD) {
-                DosKillThread(ap_scoreboard_image->servers[child_slot][c].tid);
+    /* Tell our worker threads to exit */
+    for (c=0; c<HARD_THREAD_LIMIT; c++) {
+        if (ap_scoreboard_image->servers[child_slot][c].status != SERVER_DEAD) {
+            /* Pass exit request to worker thread */
+            /* 2015-02-03 SHL handle queue full and other errors */
+            for (try = 0; try < 10; try++) {
+                rc = DosWriteQueue(workq, WORKTYPE_EXIT, 0, NULL, 0);
+                if (rc == NO_ERROR)
+                    break;          /* OK */
+                if (rc != ERROR_QUE_NO_MEMORY)
+                    break;          /* Fatal */
+                DosSleep(100);
             }
+            if (rc != NO_ERROR) {
+                ap_log_error(APLOG_MARK, APLOG_ERR, APR_FROM_OS_ERROR(rc),
+                             ap_server_conf,
+                             "DosWriteQueue failed writing exit request");
+                clean_child_exit(APEXIT_CHILDFATAL);
+                /* Does not return */
+            }
+        }
+    }
+
+    /* Wait for every worker to finish its current connection and exit.
+     *
+     * Busy workers are never killed with DosKillThread.  A worker can be
+     * killed while it holds the system wide LIBCx mutex, which mmap(),
+     * munmap(), close() and others take (PHP's allocator calls mmap and
+     * munmap all the time).  The mutex is then owned by a dead thread and
+     * LIBCx cannot recover from that: every LIBCx process on the machine,
+     * not only httpd, fails its next LIBCx call with an assertion, and new
+     * ones cannot start, until the system is rebooted.  Killing threads also
+     * left their C heap and PHP state half updated for the module shutdown
+     * that apr_pool_destroy(pchild) runs below.
+     *
+     * Workers normally finish soon: their socket I/O is bounded by the
+     * Timeout directive and PHP scripts by max_execution_time.  Log a
+     * warning each Timeout period (at least 10 seconds) while waiting, so a
+     * worker that never finishes shows up in the error log.
+     */
+    {
+        apr_interval_time_t warn_after = ap_server_conf->timeout;
+        apr_time_t start = apr_time_now();
+        apr_time_t next_warn;
+        int busy;
+
+        if (warn_after < apr_time_from_sec(10)) {
+            warn_after = apr_time_from_sec(10);
+        }
+        next_warn = start + warn_after;
+
+        for (;;) {
+            busy = 0;
+            for (c=0; c<HARD_THREAD_LIMIT; c++) {
+                if (ap_scoreboard_image->servers[child_slot][c].status != SERVER_DEAD) {
+                    busy++;
+                }
+            }
+            if (busy == 0) {
+                break;
+            }
+            if (apr_time_now() >= next_warn) {
+                ap_log_error(APLOG_MARK, APLOG_WARNING, 0, ap_server_conf,
+                             "child %d still waiting for %d busy worker "
+                             "thread(s) to finish after %" APR_TIME_T_FMT
+                             " seconds", my_pid, busy,
+                             apr_time_sec(apr_time_now() - start));
+                next_warn += warn_after;
+            }
+            DosSleep(100);
         }
     }
 
