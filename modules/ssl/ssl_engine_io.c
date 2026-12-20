@@ -115,6 +115,9 @@ typedef struct {
     conn_rec *c;
     apr_bucket_brigade *bb;    /* Brigade used as a buffer. */
     apr_status_t rc;
+#ifdef __OS2__
+    int in_accept;             /* Inside SSL_accept(), see bio_filter_out_write */
+#endif
 } bio_filter_out_ctx_t;
 
 static bio_filter_out_ctx_t *bio_filter_out_ctx_new(ssl_filter_ctx_t *filter_ctx,
@@ -125,6 +128,9 @@ static bio_filter_out_ctx_t *bio_filter_out_ctx_new(ssl_filter_ctx_t *filter_ctx
     outctx->filter_ctx = filter_ctx;
     outctx->c = c;
     outctx->bb = apr_brigade_create(c->pool, c->bucket_alloc);
+#ifdef __OS2__
+    outctx->in_accept = 0;
+#endif
 
     return outctx;
 }
@@ -245,6 +251,20 @@ static int bio_filter_out_write(BIO *bio, const char *in, int inl)
     }
 
     if (bio_filter_out_pass(outctx) < 0) {
+#ifdef __OS2__
+        /* Inside SSL_accept(), report a failed write as a retry rather than
+         * a hard error.  OpenSSL 3.x handles a hard write error by asking
+         * the *read* record layer for an alert code, and on OS/2 that layer
+         * has been seen to be NULL at that point, trapping the child in
+         * ossl_tls_handle_rlayer_return() (CALL [EAX+0x28] with EAX=0).  As
+         * a retry, SSL_accept() just returns SSL_ERROR_WANT_WRITE, and
+         * ssl_io_filter_handshake() sees the real error in outctx->rc and
+         * closes the connection as before.
+         */
+        if (outctx->in_accept) {
+            BIO_set_retry_write(bio);
+        }
+#endif
         return -1;
     }
 
@@ -1490,7 +1510,13 @@ static apr_status_t ssl_io_filter_handshake(ssl_filter_ctx_t *filter_ctx)
      * (SSL_is_init_finished() false again), and a certificate in that one
      * is late. */
     sslconn->client_cert_expected = !sslconn->initial_handshake_done;
+#ifdef __OS2__
+    ((bio_filter_out_ctx_t *)BIO_get_data(filter_ctx->pbioWrite))->in_accept = 1;
     n = SSL_accept(filter_ctx->pssl);
+    ((bio_filter_out_ctx_t *)BIO_get_data(filter_ctx->pbioWrite))->in_accept = 0;
+#else
+    n = SSL_accept(filter_ctx->pssl);
+#endif
     sslconn->client_cert_expected = 0;
     if (n > 0) {
         sslconn->initial_handshake_done = 1;
@@ -1532,7 +1558,14 @@ static apr_status_t ssl_io_filter_handshake(ssl_filter_ctx_t *filter_ctx)
              */
             return MODSSL_ERROR_HTTP_ON_HTTPS;
         }
-        else if (ssl_err == SSL_ERROR_SYSCALL) {
+        else if (ssl_err == SSL_ERROR_SYSCALL
+#ifdef __OS2__
+                 /* A failed write reported as a retry, see
+                  * bio_filter_out_write() */
+                 || (ssl_err == SSL_ERROR_WANT_WRITE
+                     && outctx->rc != APR_SUCCESS)
+#endif
+                 ) {
             ap_log_cerror(APLOG_MARK, APLOG_DEBUG, rc, c, APLOGNO(02007)
                           "SSL handshake interrupted by system "
                           "[Hint: Stop button pressed in browser?!]");
